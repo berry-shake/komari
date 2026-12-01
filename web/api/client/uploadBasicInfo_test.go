@@ -84,3 +84,48 @@ func TestV2BasicInfoFillsRegionFromGeoIP(t *testing.T) {
 		t.Fatalf("expected GeoIP region to be saved, got %q", got.Region)
 	}
 }
+
+func TestBasicInfoReportsAddressChanges(t *testing.T) {
+	flags.DatabaseType = "sqlite"
+	flags.DatabaseFile = "file:v2_basic_info_geoip?mode=memory&cache=shared"
+	db := dbcore.GetDBInstance()
+
+	clientUUID := "client-address-change"
+	if err := db.Where("uuid = ?", clientUUID).Delete(&models.Client{}).Error; err != nil {
+		t.Fatalf("reset client: %v", err)
+	}
+	now := models.FromTime(time.Now())
+	if err := db.Create(&models.Client{
+		UUID:      clientUUID,
+		Token:     "token-address-change",
+		Name:      "client_address_change",
+		IPv4:      "8.8.8.8",
+		IPv6:      "2001:4860:4860::8888",
+		CreatedAt: now,
+		UpdatedAt: now,
+	}).Error; err != nil {
+		t.Fatalf("create client: %v", err)
+	}
+
+	changed := []string{}
+	old := AddressChanged
+	AddressChanged = func(uuid string) { changed = append(changed, uuid) }
+	t.Cleanup(func() { AddressChanged = old })
+
+	upload := func(info map[string]interface{}) {
+		t.Helper()
+		if err := saveClientBasicInfo(info, clientUUID, ""); err != nil {
+			t.Fatalf("save basic info: %v", err)
+		}
+	}
+	upload(map[string]interface{}{"ipv4": "8.8.8.8", "ipv6": "2001:4860:4860::8888", "os": "Debian"})
+	upload(map[string]interface{}{"os": "Debian 13"})
+	if len(changed) != 0 {
+		t.Fatalf("unchanged addresses reported a change: %v", changed)
+	}
+	upload(map[string]interface{}{"ipv4": "1.1.1.1", "ipv6": "2001:4860:4860::8888"})
+	upload(map[string]interface{}{"ipv4": "1.1.1.1", "ipv6": "2606:4700:4700::1111"})
+	if len(changed) != 2 || changed[0] != clientUUID || changed[1] != clientUUID {
+		t.Fatalf("address changes not reported once each: %v", changed)
+	}
+}

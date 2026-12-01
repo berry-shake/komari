@@ -28,6 +28,7 @@ type DDNSRecord struct {
 	LastNode      string      `json:"last_node"`
 	LastAction    string      `json:"last_action"`
 	LastError     string      `json:"last_error"`
+	LastDetail    string      `json:"last_detail"`
 	LastCheckedAt *time.Time  `json:"last_checked_at"`
 	LastUpdateAt  *time.Time  `json:"last_update_at"`
 	CreatedAt     time.Time   `json:"created_at"`

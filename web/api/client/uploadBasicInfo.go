@@ -6,6 +6,7 @@ import (
 	"net"
 
 	"github.com/komari-monitor/komari/database/clients"
+	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/pkg/config"
 	"github.com/komari-monitor/komari/utils/geoip"
 
@@ -38,7 +39,24 @@ func saveClientBasicInfo(info map[string]interface{}, uuid string, fallbackIP st
 	info = allowed
 	applyFallbackClientIP(info, fallbackIP)
 	appendClientRegionFromGeoIP(info)
-	return clients.SaveClientInfo(info)
+	before, beforeErr := clients.GetClientByUUID(uuid)
+	if err := clients.SaveClientInfo(info); err != nil {
+		return err
+	}
+	if beforeErr == nil && addressChanged(before, info) {
+		AddressChanged(uuid)
+	}
+	return nil
+}
+
+// AddressChanged runs after an Agent upload changes a node's stored IPv4 or
+// IPv6 address. The server wires it to DDNS; the default does nothing.
+var AddressChanged = func(uuid string) {}
+
+func addressChanged(before models.Client, info map[string]interface{}) bool {
+	ipv4, hasIPv4 := info["ipv4"].(string)
+	ipv6, hasIPv6 := info["ipv6"].(string)
+	return (hasIPv4 && ipv4 != before.IPv4) || (hasIPv6 && ipv6 != before.IPv6)
 }
 
 func applyFallbackClientIP(info map[string]interface{}, fallbackIP string) {

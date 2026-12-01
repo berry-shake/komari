@@ -25,9 +25,42 @@ type Service struct {
 	running atomic.Bool
 	start   sync.Once
 	reload  chan struct{}
+	wake    chan struct{}
+	settle  time.Duration
 	ctx     context.Context
 	cancel  context.CancelFunc
 }
+
+type syncSource int
+
+const (
+	syncManual syncSource = iota
+	syncScheduled
+	syncAddress
+)
+
+func (s syncSource) label() string {
+	switch s {
+	case syncScheduled:
+		return "定时同步"
+	case syncAddress:
+		return "节点 IP 变化触发同步"
+	default:
+		return "手动同步"
+	}
+}
+
+const (
+	detailUnchanged = "IP、代理状态和 TTL 均无变化"
+	detailNoAddress = "无在线节点提供可用的公网 IP"
+)
+
+// addressSettleDelay is how long an address-triggered sync waits. An Agent
+// uploads its basic information before it reconnects its WebSocket, so the node
+// is briefly offline when a new address arrives. The same delay is used to
+// retry when a manual sync or edit holds the lock, since those may have read
+// the old address.
+const addressSettleDelay = 10 * time.Second
 
 var defaultOnce sync.Once
 var defaultService *Service
@@ -46,18 +79,23 @@ func New(db *gorm.DB, online func() []string) *Service {
 	}
 	// GORM's SQL diagnostics can include bound credentials. DDNS errors are
 	// translated by the API instead of printing SQL statements with tokens.
-	return &Service{db: db.Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)}), cf: newCloudflare(), online: online, reload: make(chan struct{}, 1), ctx: ctx, cancel: cancel}
+	return &Service{db: db.Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)}), cf: newCloudflare(), online: online, reload: make(chan struct{}, 1), wake: make(chan struct{}, 1), settle: addressSettleDelay, ctx: ctx, cancel: cancel}
 }
 func (s *Service) Start() { s.start.Do(func() { go s.schedule() }) }
 func (s *Service) Stop()  { s.cancel() }
 func (s *Service) schedule() {
+	var due time.Time // set while an address-triggered sync is pending
 	for {
-		cfg, err := s.settings()
-		interval := 5
-		if err == nil && cfg.Interval >= 1 && cfg.Interval <= 1440 {
-			interval = cfg.Interval
+		wait := time.Until(due)
+		if due.IsZero() {
+			cfg, err := s.settings()
+			interval := 5
+			if err == nil && cfg.Interval >= 1 && cfg.Interval <= 1440 {
+				interval = cfg.Interval
+			}
+			wait = time.Duration(interval) * time.Minute
 		}
-		timer := time.NewTimer(time.Duration(interval) * time.Minute)
+		timer := time.NewTimer(wait)
 		select {
 		case <-s.ctx.Done():
 			timer.Stop()
@@ -65,13 +103,52 @@ func (s *Service) schedule() {
 		case <-s.reload:
 			timer.Stop()
 			continue
+		case <-s.wake:
+			timer.Stop()
+			// Later changes join the pending sync instead of postponing it.
+			if due.IsZero() {
+				due = time.Now().Add(s.settle)
+			}
+			continue
 		case <-timer.C:
-			// Re-read before a scheduled write: disabling takes effect immediately.
-			cfg, err = s.settings()
-			if err == nil && cfg.Enabled {
-				if _, err = s.sync(s.ctx, true); err != nil && err != ErrBusy {
-					log.Println("DDNS scheduled sync failed")
+		}
+		source := syncScheduled
+		if !due.IsZero() {
+			source = syncAddress
+		}
+		due = time.Time{}
+		// Re-read before a write: disabling takes effect immediately.
+		cfg, err := s.settings()
+		if err != nil || !cfg.Enabled {
+			continue
+		}
+		_, err = s.sync(s.ctx, source)
+		switch {
+		case err == ErrBusy && source == syncAddress:
+			due = time.Now().Add(s.settle)
+		case err != nil && err != ErrBusy:
+			log.Println("DDNS scheduled sync failed")
+		}
+	}
+}
+
+// NodeAddressChanged schedules a sync shortly after an Agent reports a new
+// address for a node that any DDNS record uses, instead of waiting for the next
+// interval. The periodic sync remains the fallback, for example for changes
+// reported while DDNS was disabled.
+func (s *Service) NodeAddressChanged(uuid string) {
+	rows := []models.DDNSRecord{}
+	if err := s.db.Select("source_nodes").Find(&rows).Error; err != nil {
+		return
+	}
+	for _, r := range rows {
+		for _, id := range r.SourceNodes {
+			if id == uuid {
+				select {
+				case s.wake <- struct{}{}:
+				default:
 				}
+				return
 			}
 		}
 	}
@@ -95,9 +172,9 @@ type SyncReport struct {
 }
 
 func (s *Service) Sync(parent context.Context) (SyncReport, error) {
-	return s.sync(parent, false)
+	return s.sync(parent, syncManual)
 }
-func (s *Service) sync(parent context.Context, scheduled bool) (SyncReport, error) {
+func (s *Service) sync(parent context.Context, source syncSource) (SyncReport, error) {
 	result := SyncReport{OK: true, Records: []SyncResult{}}
 	if !s.mu.TryLock() {
 		return result, ErrBusy
@@ -113,7 +190,7 @@ func (s *Service) sync(parent context.Context, scheduled bool) (SyncReport, erro
 	if err != nil {
 		return result, err
 	}
-	if scheduled && !cfg.Enabled {
+	if source != syncManual && !cfg.Enabled {
 		return result, nil
 	}
 	records := []models.DDNSRecord{}
@@ -143,11 +220,31 @@ func (s *Service) sync(parent context.Context, scheduled bool) (SyncReport, erro
 	}
 	result.Total = len(records)
 	result.OK = result.Errors == 0
-	detail := fmt.Sprintf("同步完成：共 %d 条，创建/更新 %d 条，跳过 %d 条，失败 %d 条", result.Total, result.Changed, result.Skipped, result.Errors)
+	// An automatic round with nothing written or failed leaves no summary, so the
+	// bounded log keeps real changes instead of hours of unchanged rounds.
+	if source != syncManual && result.Changed == 0 && result.Errors == 0 {
+		return result, nil
+	}
+	detail := fmt.Sprintf("%s完成：共 %d 条，创建/更新 %d 条，跳过 %d 条，失败 %d 条", source.label(), result.Total, result.Changed, result.Skipped, result.Errors)
 	if err = appendLog(s.db, models.DDNSLog{Action: "sync", Success: result.OK, Detail: detail}); err != nil {
 		return result, err
 	}
 	return result, nil
+}
+
+// recordLogWanted reports whether a record's sync outcome belongs in the
+// bounded log. Writes and failures always do. A skip only does when it changes
+// the record's state: losing every usable source address, or recovering from
+// that or from an error.
+func recordLogWanted(prevAction, prevDetail, action, detail string) bool {
+	switch {
+	case action != "skip":
+		return true
+	case detail == detailNoAddress:
+		return prevDetail != detailNoAddress
+	default:
+		return prevAction == "error" || prevDetail == detailNoAddress
+	}
 }
 func targetNode(r models.DDNSRecord, nodes map[string]Node) (Node, string) {
 	for _, id := range r.SourceNodes {
@@ -167,6 +264,7 @@ func targetNode(r models.DDNSRecord, nodes map[string]Node) (Node, string) {
 }
 func (s *Service) syncRecord(ctx context.Context, cfg models.DDNSSettings, row models.DDNSRecord, nodes map[string]Node, cache map[string][]zone) SyncResult {
 	result := SyncResult{ID: row.ID, RecordName: row.RecordName, RecordType: row.RecordType, Action: "error"}
+	prevAction, prevDetail := row.LastAction, row.LastDetail
 	token := row.APIToken
 	if token == "" {
 		token = cfg.APIToken
@@ -184,7 +282,7 @@ func (s *Service) syncRecord(ctx context.Context, cfg models.DDNSSettings, row m
 		node, ip = targetNode(row, nodes)
 		if ip == "" {
 			result.Action = "skip"
-			detail = "无在线节点提供可用的公网 IP"
+			detail = detailNoAddress
 			return nil
 		}
 		zoneID := row.ZoneID
@@ -223,7 +321,7 @@ func (s *Service) syncRecord(ctx context.Context, cfg models.DDNSSettings, row m
 			if sameIP(existing.Content, ip) && existing.Proxied == row.Proxied && (row.Proxied || existing.TTL == ttl) {
 				result.Action = "skip"
 				result.IP = ip
-				detail = "IP、代理状态和 TTL 均无变化"
+				detail = detailUnchanged
 				return nil
 			}
 		}
@@ -243,6 +341,7 @@ func (s *Service) syncRecord(ctx context.Context, cfg models.DDNSSettings, row m
 	row.LastCheckedAt = &now
 	row.LastAction = result.Action
 	row.LastError = result.Error
+	row.LastDetail = detail
 	if result.IP != "" {
 		row.LastIP = result.IP
 		row.LastNode = node.Name
@@ -253,6 +352,9 @@ func (s *Service) syncRecord(ctx context.Context, cfg models.DDNSSettings, row m
 	err := s.db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Save(&row).Error; err != nil {
 			return err
+		}
+		if !recordLogWanted(prevAction, prevDetail, result.Action, detail) {
+			return nil
 		}
 		return appendLog(tx, models.DDNSLog{RecordID: row.ID, RecordName: row.RecordName, RecordType: row.RecordType, Action: result.Action, Success: result.Error == "", Detail: detail, IP: result.IP})
 	})

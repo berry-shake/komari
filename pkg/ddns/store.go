@@ -249,6 +249,7 @@ func (s *Service) SaveRecord(id string, in RecordInput) (RecordView, error) {
 	}
 	row.LastAction = "pending"
 	row.LastError = ""
+	row.LastDetail = ""
 	err = s.db.Transaction(func(tx *gorm.DB) error {
 		if err := tx.Save(&row).Error; err != nil {
 			return err

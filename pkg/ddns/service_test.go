@@ -284,7 +284,7 @@ func TestConcurrentSyncAndEditAreRejected(t *testing.T) {
 	// A scheduled callback that was queued before disable must recheck under lock.
 	calls := 0
 	mockCloudflare(t, s, func(w http.ResponseWriter, r *http.Request) { calls++; respond(w, []zone{}) })
-	_, err := s.sync(context.Background(), true)
+	_, err := s.sync(context.Background(), syncScheduled)
 	if err != nil || calls != 0 {
 		t.Fatal("disabled scheduler contacted Cloudflare")
 	}
