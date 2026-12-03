@@ -2,6 +2,7 @@ package ddns
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"sync"
@@ -27,6 +28,7 @@ type Service struct {
 	reload  chan struct{}
 	wake    chan struct{}
 	settle  time.Duration
+	nextRun atomic.Int64 // UnixNano of the scheduler's next check; 0 before it starts
 	ctx     context.Context
 	cancel  context.CancelFunc
 }
@@ -95,6 +97,7 @@ func (s *Service) schedule() {
 			}
 			wait = time.Duration(interval) * time.Minute
 		}
+		s.nextRun.Store(time.Now().Add(wait).UnixNano())
 		timer := time.NewTimer(wait)
 		select {
 		case <-s.ctx.Done():
@@ -161,6 +164,7 @@ type SyncResult struct {
 	Action     string `json:"action"`
 	IP         string `json:"ip,omitempty"`
 	Error      string `json:"error,omitempty"`
+	Detail     string `json:"detail"`
 }
 type SyncReport struct {
 	OK      bool         `json:"ok"`
@@ -174,18 +178,75 @@ type SyncReport struct {
 func (s *Service) Sync(parent context.Context) (SyncReport, error) {
 	return s.sync(parent, syncManual)
 }
+
+// SyncRecord syncs one record now, even while scheduled sync is disabled. As
+// with a full manual sync, the administrator's action is always logged.
+func (s *Service) SyncRecord(parent context.Context, id string) (RecordView, SyncResult, error) {
+	ctx, end, err := s.begin(parent)
+	if err != nil {
+		return RecordView{}, SyncResult{}, err
+	}
+	defer end()
+	cfg, err := s.settings()
+	if err != nil {
+		return RecordView{}, SyncResult{}, err
+	}
+	var row models.DDNSRecord
+	if err = s.db.First(&row, "id = ?", id).Error; errors.Is(err, gorm.ErrRecordNotFound) {
+		return RecordView{}, SyncResult{}, ErrNotFound
+	} else if err != nil {
+		return RecordView{}, SyncResult{}, err
+	}
+	byID, err := s.nodesByID()
+	if err != nil {
+		return RecordView{}, SyncResult{}, err
+	}
+	result := s.syncRecord(ctx, cfg, row, byID, map[string][]zone{})
+	if err = appendLog(s.db, models.DDNSLog{RecordID: row.ID, RecordName: row.RecordName, RecordType: row.RecordType, Action: "sync", Success: result.Error == "", Detail: "手动同步：" + result.Detail, IP: result.IP}); err != nil {
+		return RecordView{}, result, err
+	}
+	if err = s.db.First(&row, "id = ?", id).Error; err != nil {
+		return RecordView{}, result, err
+	}
+	return recordView(row), result, nil
+}
+
+func (s *Service) nodesByID() (map[string]Node, error) {
+	nodes, err := s.Nodes()
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[string]Node, len(nodes))
+	for _, n := range nodes {
+		byID[n.UUID] = n
+	}
+	return byID, nil
+}
+
+// begin takes the lock shared with edits and returns a context that ends after
+// two minutes or when the service stops. end releases both.
+func (s *Service) begin(parent context.Context) (ctx context.Context, end func(), err error) {
+	if !s.mu.TryLock() {
+		return nil, nil, ErrBusy
+	}
+	s.running.Store(true)
+	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
+	stop := context.AfterFunc(s.ctx, cancel)
+	return ctx, func() {
+		stop()
+		cancel()
+		s.running.Store(false)
+		s.mu.Unlock()
+	}, nil
+}
+
 func (s *Service) sync(parent context.Context, source syncSource) (SyncReport, error) {
 	result := SyncReport{OK: true, Records: []SyncResult{}}
-	if !s.mu.TryLock() {
-		return result, ErrBusy
+	ctx, end, err := s.begin(parent)
+	if err != nil {
+		return result, err
 	}
-	defer s.mu.Unlock()
-	s.running.Store(true)
-	defer s.running.Store(false)
-	ctx, cancel := context.WithTimeout(parent, 2*time.Minute)
-	defer cancel()
-	stop := context.AfterFunc(s.ctx, cancel)
-	defer stop()
+	defer end()
 	cfg, err := s.settings()
 	if err != nil {
 		return result, err
@@ -197,13 +258,9 @@ func (s *Service) sync(parent context.Context, source syncSource) (SyncReport, e
 	if err = s.db.Order("created_at,id").Find(&records).Error; err != nil {
 		return result, err
 	}
-	nodes, err := s.Nodes()
+	byID, err := s.nodesByID()
 	if err != nil {
 		return result, err
-	}
-	byID := map[string]Node{}
-	for _, n := range nodes {
-		byID[n.UUID] = n
 	}
 	cache := map[string][]zone{}
 	for _, r := range records {
@@ -337,6 +394,7 @@ func (s *Service) syncRecord(ctx context.Context, cfg models.DDNSSettings, row m
 		result.Error = describeError(err, token)
 		detail = result.Error
 	}
+	result.Detail = detail
 	now := time.Now().UTC()
 	row.LastCheckedAt = &now
 	row.LastAction = result.Action
@@ -361,6 +419,7 @@ func (s *Service) syncRecord(ctx context.Context, cfg models.DDNSSettings, row m
 	if err != nil {
 		result.Action = "error"
 		result.Error = "保存 DDNS 同步状态失败"
+		result.Detail = result.Error
 		return result
 	}
 	if (result.Action == "create" || result.Action == "update") && cfg.Notify && s.notify != nil {

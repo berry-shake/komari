@@ -34,6 +34,9 @@ type SettingsView struct {
 	Notify   bool `json:"notify"`
 	TokenSet bool `json:"api_token_set"`
 	Running  bool `json:"running"`
+	// NextRunAt is when the scheduler next checks the records; null while
+	// scheduled sync is disabled or before the scheduler has started.
+	NextRunAt *time.Time `json:"next_run_at"`
 }
 type RecordInput struct {
 	ZoneID      string   `json:"zone_id"`
@@ -49,7 +52,30 @@ type RecordInput struct {
 type RecordView struct {
 	models.DDNSRecord
 	TokenSet bool `json:"api_token_set"`
+	// Status summarizes the last outcome so clients need not parse the
+	// human-readable detail: ok, updated, pending, no_source or error.
+	Status string `json:"status"`
 }
+
+func recordView(r models.DDNSRecord) RecordView {
+	return RecordView{DDNSRecord: r, TokenSet: r.APIToken != "", Status: recordStatus(r)}
+}
+
+func recordStatus(r models.DDNSRecord) string {
+	switch {
+	case r.LastAction == "error" || r.LastError != "":
+		return "error"
+	case r.LastAction == "pending" || r.LastAction == "":
+		return "pending"
+	case r.LastDetail == detailNoAddress:
+		return "no_source"
+	case r.LastAction == "create" || r.LastAction == "update":
+		return "updated"
+	default:
+		return "ok"
+	}
+}
+
 type Node struct {
 	UUID   string `json:"uuid"`
 	Name   string `json:"name"`
@@ -72,7 +98,12 @@ func (s *Service) settings() (models.DDNSSettings, error) {
 }
 func (s *Service) Settings() (SettingsView, error) {
 	cfg, err := s.settings()
-	return SettingsView{Enabled: cfg.Enabled, Interval: cfg.Interval, Notify: cfg.Notify, TokenSet: cfg.APIToken != "", Running: s.running.Load()}, err
+	view := SettingsView{Enabled: cfg.Enabled, Interval: cfg.Interval, Notify: cfg.Notify, TokenSet: cfg.APIToken != "", Running: s.running.Load()}
+	if next := s.nextRun.Load(); cfg.Enabled && next != 0 {
+		t := time.Unix(0, next).UTC()
+		view.NextRunAt = &t
+	}
+	return view, err
 }
 func replaceToken(old string, value *string, clear bool) (string, error) {
 	if clear {
@@ -126,7 +157,7 @@ func (s *Service) Records() ([]RecordView, error) {
 	}
 	out := make([]RecordView, 0, len(rows))
 	for _, r := range rows {
-		out = append(out, RecordView{DDNSRecord: r, TokenSet: r.APIToken != ""})
+		out = append(out, recordView(r))
 	}
 	return out, nil
 }
@@ -256,7 +287,7 @@ func (s *Service) SaveRecord(id string, in RecordInput) (RecordView, error) {
 		}
 		return appendLog(tx, models.DDNSLog{RecordID: row.ID, RecordName: name, RecordType: kind, Action: action, Success: true, Detail: "保存 DDNS 记录"})
 	})
-	return RecordView{DDNSRecord: row, TokenSet: token != ""}, err
+	return recordView(row), err
 }
 func (s *Service) DeleteRecord(id string) error {
 	if !s.mu.TryLock() {

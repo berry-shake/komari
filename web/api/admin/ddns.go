@@ -42,6 +42,13 @@ func RegisterDDNSRoutes(group *gin.RouterGroup, service *ddns.Service) {
 		ddnsRespond(c, v, e)
 	})
 	g.DELETE("/records/:id", func(c *gin.Context) { ddnsRespond(c, nil, service.DeleteRecord(c.Param("id"))) })
+	g.POST("/records/:id/sync", func(c *gin.Context) {
+		record, result, e := service.SyncRecord(c.Request.Context(), c.Param("id"))
+		ddnsRespond(c, struct {
+			Record ddns.RecordView `json:"record"`
+			Result ddns.SyncResult `json:"result"`
+		}{record, result}, e)
+	})
 	g.GET("/nodes", func(c *gin.Context) { v, e := service.Nodes(); ddnsRespond(c, v, e) })
 	g.POST("/sync", func(c *gin.Context) { v, e := service.Sync(c.Request.Context()); ddnsRespond(c, v, e) })
 	g.GET("/logs", func(c *gin.Context) {

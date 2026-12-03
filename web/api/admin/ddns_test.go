@@ -49,7 +49,7 @@ func TestDDNSAdminAPI(t *testing.T) {
 		return w.Body.String()
 	}
 	for _, role := range []string{api.RoleGuest, api.RoleClient, ""} {
-		for _, route := range [][2]string{{"GET", "settings"}, {"PUT", "settings"}, {"GET", "records"}, {"POST", "records"}, {"PUT", "records/x"}, {"DELETE", "records/x"}, {"GET", "nodes"}, {"POST", "sync"}, {"GET", "logs"}, {"DELETE", "logs"}} {
+		for _, route := range [][2]string{{"GET", "settings"}, {"PUT", "settings"}, {"GET", "records"}, {"POST", "records"}, {"PUT", "records/x"}, {"DELETE", "records/x"}, {"POST", "records/x/sync"}, {"GET", "nodes"}, {"POST", "sync"}, {"GET", "logs"}, {"DELETE", "logs"}} {
 			call(role, route[0], route[1], "{}", 401)
 		}
 	}
@@ -84,6 +84,18 @@ func TestDDNSAdminAPI(t *testing.T) {
 		t.Fatal("node token leaked")
 	}
 	call(api.RoleAdmin, "POST", "sync", "", 200) // offline node must not make provider calls
+	// A single-record sync answers with the refreshed record and its outcome.
+	raw = call(api.RoleAdmin, "POST", "records/"+envelope.Data.ID+"/sync", "", 200)
+	var synced struct {
+		Data struct {
+			Record ddns.RecordView `json:"record"`
+			Result ddns.SyncResult `json:"result"`
+		} `json:"data"`
+	}
+	if err = json.Unmarshal([]byte(raw), &synced); err != nil || synced.Data.Record.Status != "no_source" || synced.Data.Result.Action != "skip" || strings.Contains(raw, "private-record-token") {
+		t.Fatalf("unexpected record sync response: %s %v", raw, err)
+	}
+	call(api.RoleAdmin, "POST", "records/missing/sync", "", 404)
 	raw = call(api.RoleAdmin, "GET", "logs", "", 200)
 	if strings.Contains(raw, "private-record-token") {
 		t.Fatal("log token leaked")
