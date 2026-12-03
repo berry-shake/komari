@@ -28,14 +28,16 @@
 
 ## CI 和发布
 
-CI 在 mod push、PR 或手动触发时执行，不发布。Release 仅从 mod 手动触发，要求已经存在且属于该分支历史的纯数字标签。拒绝覆盖任何已有 Release/草稿，拒绝倒退到已发布数字版本；旧 fork 标签只在首次迁移预检中跳过，不重新发布。
+CI 在 mod push、PR 或手动触发时执行，不发布。服务端 CI 只做检查（前端构建、测试、漏洞扫描、竞态测试和本机编译）；8 个平台的交叉编译放在 cross-build，只在 go.mod、go.sum 或 .github 变化时及手动触发时运行。服务端 Release 要求被发布的提交已有成功的 CI，不再重复测试，只构建和发布二进制。Release 仅从 mod 手动触发，要求已经存在且属于该分支历史的纯数字标签。拒绝覆盖任何已有 Release/草稿，拒绝倒退到已发布数字版本；旧 fork 标签只在首次迁移预检中跳过，不重新发布。
 
 前端先验证、发布并固定 SHA，再发布服务端；Agent 可独立发布。发布生成每个附件的 .sha256 和 SHA256SUMS，正式 Release 与版本镜像完成后，将 GitHub latest 和镜像 latest 指向本次版本。镜像 latest 的用户可能由其自行配置的更新器自动升级。
 
 ```sh
 git switch mod
+git push origin mod
+# 等待该提交的 CI 通过（Actions 页面或 gh run watch 查看）
 git tag -a 1.2.4 -m 1.2.4
-git push origin mod refs/tags/1.2.4
+git push origin refs/tags/1.2.4
 gh -R berry-shake/REPOSITORY workflow run release.yml --ref mod -f tag=1.2.4
 ```
 

@@ -17,6 +17,9 @@ jobs:
   prepare:
     if: github.repository == 'berry-shake/komari'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
       sha: ${{ steps.prepare.outputs.sha }}
     steps:
@@ -28,6 +31,18 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 scripts/release.py prepare "$TAG" berry-shake/komari
+      # CI already ran the tests, vulnerability scan and race checks on this
+      # commit; requiring it to have passed replaces running them again here.
+      - name: Require passing CI for the tagged commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ steps.prepare.outputs.sha }}
+        run: |
+          passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$SHA&status=success&per_page=1" --jq '.total_count')
+          if [ "$passed" -eq 0 ]; then
+            echo "CI has not passed for $SHA. Push it to mod and wait for CI before releasing." >&2
+            exit 1
+          fi
   frontend:
     needs: prepare
     runs-on: ubuntu-latest
@@ -38,25 +53,6 @@ jobs:
       - uses: ./.github/actions/build-frontend
         with:
           artifact-name: komari-frontend
-  test:
-    needs: [prepare, frontend]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          ref: ${{ needs.prepare.outputs.sha }}
-      - uses: actions/setup-go@v7.0.0
-        with:
-          go-version-file: go.mod
-          cache-dependency-path: go.sum
-      - uses: ./.github/actions/restore-frontend
-      - run: python3 -m unittest discover -s scripts -p 'test_*.py'
-      - run: go test -short ./...
-      - name: Scan reachable Go vulnerabilities
-        run: |
-          go install golang.org/x/vuln/cmd/govulncheck@v1.8.0
-          govulncheck ./...
-      - run: go test -race -short ./database/accounts ./pkg/ddns ./web/api/... ./web/router ./web/connection ./web/oauth/... ./web/security ./utils/log ./utils/messageSender/javascript ./database/queryguard
   binaries:
     needs: [prepare, frontend]
     runs-on: ubuntu-latest
@@ -97,7 +93,7 @@ jobs:
           path: build/*
           if-no-files-found: error
   publish:
-    needs: [prepare, binaries, test]
+    needs: [prepare, binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: write
