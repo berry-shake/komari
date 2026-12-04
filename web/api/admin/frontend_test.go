@@ -21,6 +21,7 @@ func TestFrontendAdminAPI(t *testing.T) {
 			"dist/index.html":     {Data: []byte("embedded")},
 		},
 		API:        "http://127.0.0.1:1", // nothing listens: release checks fail
+		Download:   "http://127.0.0.1:1",
 		AutoUpdate: func() bool { return auto },
 		SetAuto:    func(v bool) error { auto = v; return nil },
 	})

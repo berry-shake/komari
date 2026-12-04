@@ -73,6 +73,7 @@ type Options struct {
 	Embedded   fs.FS  // the default theme embedded in the binary: komari-theme.json, dist/
 	Repo       string
 	API        string // GitHub API base URL
+	Download   string // GitHub web base URL, for release download links
 	Client     *http.Client
 	Level      int
 	AutoUpdate func() bool
@@ -98,6 +99,9 @@ func New(opts Options) *Manager {
 	}
 	if opts.API == "" {
 		opts.API = "https://api.github.com"
+	}
+	if opts.Download == "" {
+		opts.Download = "https://github.com"
 	}
 	if opts.Client == nil {
 		opts.Client = http.DefaultClient

@@ -80,13 +80,20 @@ type fakeRelease struct {
 	checksum   string // defaults to the archive's real SHA-256
 }
 
-// githubStub serves a releases list and its assets like the GitHub API does.
+// githubStub serves a releases list like the GitHub API, and release
+// downloads like github.com: /{repo}/releases/latest/download/{asset}
+// redirects to /{repo}/releases/download/{tag}/{asset}.
 type githubStub struct {
 	mu       sync.Mutex
 	releases []fakeRelease
-	hits     map[string]int
-	srv      *httptest.Server
+	latest   string // the release GitHub marks as latest; defaults to the first published one
+	// rateLimited makes the API answer like an exhausted rate limit.
+	rateLimited bool
+	hits        map[string]int
+	srv         *httptest.Server
 }
+
+const apiList = "/repos/" + DefaultRepo + "/releases"
 
 func newGitHub(t *testing.T, releases ...fakeRelease) *githubStub {
 	g := &githubStub{releases: releases, hits: map[string]int{}}
@@ -94,7 +101,13 @@ func newGitHub(t *testing.T, releases ...fakeRelease) *githubStub {
 		g.mu.Lock()
 		defer g.mu.Unlock()
 		g.hits[r.URL.Path]++
-		if r.URL.Path == "/repos/"+DefaultRepo+"/releases" {
+		if r.URL.Path == apiList {
+			if g.rateLimited {
+				w.Header().Set("X-RateLimit-Remaining", "0")
+				w.Header().Set("X-RateLimit-Reset", fmt.Sprint(time.Now().Add(19*time.Minute+10*time.Second).Unix()))
+				http.Error(w, `{"message":"API rate limit exceeded"}`, http.StatusForbidden)
+				return
+			}
 			out := []map[string]any{}
 			for _, rel := range g.releases {
 				assets := []map[string]string{
@@ -109,13 +122,32 @@ func newGitHub(t *testing.T, releases ...fakeRelease) *githubStub {
 			_ = json.NewEncoder(w).Encode(out)
 			return
 		}
+		latestPrefix := "/" + DefaultRepo + "/releases/latest/download/"
+		if asset, ok := strings.CutPrefix(r.URL.Path, latestPrefix); ok {
+			tag := g.latest
+			for _, rel := range g.releases {
+				if tag == "" && !rel.draft && !rel.prerelease {
+					tag = rel.tag
+				}
+			}
+			http.Redirect(w, r, "/"+DefaultRepo+"/releases/download/"+tag+"/"+asset, http.StatusFound)
+			return
+		}
 		for _, rel := range g.releases {
-			prefix := "/dl/" + rel.tag + "/"
-			if !strings.HasPrefix(r.URL.Path, prefix) {
+			var asset string
+			var ok bool
+			if asset, ok = strings.CutPrefix(r.URL.Path, "/dl/"+rel.tag+"/"); !ok {
+				asset, ok = strings.CutPrefix(r.URL.Path, "/"+DefaultRepo+"/releases/download/"+rel.tag+"/")
+			}
+			if !ok {
 				continue
 			}
-			switch strings.TrimPrefix(r.URL.Path, prefix) {
+			switch asset {
 			case ManifestFile:
+				if rel.manifest == "" {
+					http.NotFound(w, r)
+					return
+				}
 				fmt.Fprint(w, rel.manifest)
 			case archiveAsset:
 				_, _ = w.Write(rel.archive)
@@ -126,6 +158,8 @@ func newGitHub(t *testing.T, releases ...fakeRelease) *githubStub {
 					sum = hex.EncodeToString(s[:])
 				}
 				fmt.Fprintf(w, "%s  %s\n", sum, archiveAsset)
+			default:
+				http.NotFound(w, r)
 			}
 			return
 		}
@@ -141,9 +175,19 @@ func (g *githubStub) hitsFor(path string) int {
 	return g.hits[path]
 }
 
+func (g *githubStub) totalHits() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	n := 0
+	for _, c := range g.hits {
+		n += c
+	}
+	return n
+}
+
 func newManager(t *testing.T, dir, embedded string, g *githubStub) *Manager {
 	t.Helper()
-	return New(Options{Dir: dir, Embedded: embeddedFS(embedded), API: g.srv.URL, Client: g.srv.Client(), Level: 1})
+	return New(Options{Dir: dir, Embedded: embeddedFS(embedded), API: g.srv.URL, Download: g.srv.URL, Client: g.srv.Client(), Level: 1})
 }
 
 func release(t *testing.T, tag string, requires int) fakeRelease {
@@ -180,8 +224,77 @@ func TestCheckPicksNewestCompatibleRelease(t *testing.T) {
 	if err != nil || res.Available != nil || res.Latest == nil || res.Latest.Version != "1.2.15" {
 		t.Fatalf("up to date: %+v %v", res, err)
 	}
-	if up.hitsFor("/dl/1.2.15/"+ManifestFile) != 0 {
-		t.Fatal("manifest fetched for a release that is not newer")
+	if up.hitsFor(apiList) != 0 {
+		t.Fatal("the API was used although the latest release is not newer")
+	}
+}
+
+// A normal check and install use only release downloads, which are not rate
+// limited, never the API.
+func TestCheckAndInstallAvoidTheAPI(t *testing.T) {
+	g := newGitHub(t, release(t, "1.2.17", 1), release(t, "1.2.16", 1))
+	g.rateLimited = true
+	m := newManager(t, t.TempDir(), "1.2.15", g)
+	res, err := m.Check(context.Background())
+	if err != nil || res.Available == nil || res.Available.Version != "1.2.17" || res.Latest.Version != "1.2.17" {
+		t.Fatalf("check: %+v %v", res, err)
+	}
+	if st, err := m.Install(context.Background()); err != nil || st.Version != "1.2.17" {
+		t.Fatalf("install: %+v %v", st, err)
+	}
+	if n := g.hitsFor(apiList); n != 0 {
+		t.Fatalf("API called %d times", n)
+	}
+}
+
+// Without a separate manifest on the latest release, the API list is used, and
+// an exhausted rate limit is reported with the wait.
+func TestOldLatestReleaseFallsBackToTheAPI(t *testing.T) {
+	g := newGitHub(t, fakeRelease{tag: "1.2.15", archive: packageOf(t, "1.2.15", 1)}, release(t, "1.2.14", 1))
+	g.latest = "1.2.15"
+	m := newManager(t, t.TempDir(), "1.2.13", g)
+	res, err := m.Check(context.Background())
+	if err != nil || res.Available == nil || res.Available.Version != "1.2.14" {
+		t.Fatalf("check: %+v %v", res, err)
+	}
+	if g.hitsFor(apiList) != 1 {
+		t.Fatal("the API list was not used")
+	}
+	g.rateLimited = true
+	_, err = m.Check(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "约 20 分钟后恢复") || strings.Contains(err.Error(), "404") {
+		t.Fatalf("rate limited check: %v", err)
+	}
+	if st := m.Status(); st.Check == nil || st.Check.Error != err.Error() {
+		t.Fatalf("error not kept for the status: %+v", st.Check)
+	}
+}
+
+// When the latest release needs a newer server and the API is unavailable, the
+// check still answers that the server needs updating.
+func TestIncompatibleLatestWithoutTheAPI(t *testing.T) {
+	g := newGitHub(t, release(t, "1.2.17", 2), release(t, "1.2.16", 1))
+	g.rateLimited = true
+	res, err := newManager(t, t.TempDir(), "1.2.15", g).Check(context.Background())
+	if err != nil || res.Latest == nil || res.Latest.Compatible || res.Latest.RequiresAPI != 2 || res.Available != nil {
+		t.Fatalf("check: %+v %v", res, err)
+	}
+}
+
+func TestRateLimitMessage(t *testing.T) {
+	now := time.Unix(1_000_000, 0)
+	h := http.Header{}
+	if rateLimited(h, now) != nil {
+		t.Fatal("a plain 403 read as a rate limit")
+	}
+	h.Set("X-RateLimit-Remaining", "0")
+	h.Set("X-RateLimit-Reset", fmt.Sprint(now.Add(90*time.Second).Unix()))
+	if err := rateLimited(h, now); err == nil || !strings.Contains(err.Error(), "约 2 分钟") {
+		t.Fatalf("reset: %v", err)
+	}
+	h = http.Header{"Retry-After": {"30"}}
+	if err := rateLimited(h, now); err == nil || !strings.Contains(err.Error(), "约 1 分钟") {
+		t.Fatalf("retry-after: %v", err)
 	}
 }
 
@@ -314,7 +427,7 @@ func TestScheduledUpdateRunsOnlyWhenEnabled(t *testing.T) {
 		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
 			g := newGitHub(t, release(t, "1.2.16", 1))
 			logs := make(chan string, 4)
-			m := New(Options{Dir: t.TempDir(), Embedded: embeddedFS("1.2.15"), API: g.srv.URL, Client: g.srv.Client(), Level: 1,
+			m := New(Options{Dir: t.TempDir(), Embedded: embeddedFS("1.2.15"), API: g.srv.URL, Download: g.srv.URL, Client: g.srv.Client(), Level: 1,
 				AutoUpdate: func() bool { return enabled }, Log: func(s string) { logs <- s }, StartDelay: 10 * time.Millisecond})
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
@@ -331,7 +444,7 @@ func TestScheduledUpdateRunsOnlyWhenEnabled(t *testing.T) {
 				if enabled {
 					t.Fatal("scheduled update did not run")
 				}
-				if g.hitsFor("/repos/"+DefaultRepo+"/releases") != 0 {
+				if g.totalHits() != 0 {
 					t.Fatal("checked for updates while disabled")
 				}
 			}

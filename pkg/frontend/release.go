@@ -92,6 +92,9 @@ func compareVersions(a, b string) int {
 	return 0
 }
 
+// errNotFound is a 404: for a release download, the asset does not exist.
+var errNotFound = errors.New("HTTP 404")
+
 func (m *Manager) get(ctx context.Context, target, accept string, limit int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
 	if err != nil {
@@ -109,6 +112,14 @@ func (m *Manager) get(ctx context.Context, target, accept string, limit int64) (
 		return nil, err
 	}
 	defer resp.Body.Close()
+	switch {
+	case resp.StatusCode == http.StatusNotFound:
+		return nil, errNotFound
+	case resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests:
+		if err := rateLimited(resp.Header, time.Now()); err != nil {
+			return nil, err
+		}
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
@@ -122,20 +133,107 @@ func (m *Manager) get(ctx context.Context, target, accept string, limit int64) (
 	return body, nil
 }
 
+// rateLimited explains a GitHub API rate limit response, or returns nil if the
+// response is not one. Requests without a token share 60 an hour per IP
+// address with everything else on the host.
+func rateLimited(h http.Header, now time.Time) error {
+	var wait time.Duration
+	if after, err := strconv.Atoi(h.Get("Retry-After")); err == nil && after >= 0 {
+		wait = time.Duration(after) * time.Second
+	} else if h.Get("X-RateLimit-Remaining") == "0" {
+		if reset, err := strconv.ParseInt(h.Get("X-RateLimit-Reset"), 10, 64); err == nil {
+			wait = time.Unix(reset, 0).Sub(now)
+		}
+	} else {
+		return nil
+	}
+	minutes := int((wait + time.Minute - 1) / time.Minute)
+	if minutes < 1 {
+		minutes = 1
+	}
+	return fmt.Errorf("GitHub API 请求次数已达上限，约 %d 分钟后恢复", minutes)
+}
+
 type candidate struct {
 	Release
 	manifest string
 }
 
-// findRelease lists recent releases and reports the newest one and the newest
-// compatible one newer than current. Drafts, prereleases, non-numeric tags and
-// releases without the archive, its checksum and a separate manifest are
-// ignored.
+// findRelease reports the newest release and the newest compatible release
+// newer than current.
+//
+// It first reads the manifest of the release GitHub marks as latest through
+// a release download link, which is not subject to the API rate limit, so a
+// normal check makes no API request. The API release list is used only when
+// that release has no separate manifest, or needs a newer server and an older
+// compatible release might still be newer than current.
 func (m *Manager) findRelease(ctx context.Context, current string) (*CheckResult, error) {
+	res := &CheckResult{CheckedAt: time.Now().UTC()}
+	latest, err := m.latestRelease(ctx)
+	if err == nil {
+		switch {
+		case compareVersions(latest.Version, current) <= 0:
+			res.Latest = &Release{Version: latest.Version, RequiresAPI: latest.RequiresAPI, Compatible: true}
+		case latest.Compatible:
+			newest := latest
+			res.Latest, res.Available = &newest, &latest
+		default:
+			res.Latest = &latest
+			// Without the list the answer stays "update the server first".
+			if listed, err := m.listReleases(ctx, current); err == nil {
+				res.Available = listed.Available
+			}
+		}
+		return res, nil
+	}
+	listed, listErr := m.listReleases(ctx, current)
+	switch {
+	case listErr == nil:
+		return listed, nil
+	case errors.Is(err, errNotFound):
+		return nil, fmt.Errorf("查询前端版本失败: %w", listErr)
+	default:
+		return nil, fmt.Errorf("查询前端版本失败: %v；通过 GitHub API 查询也失败: %w", err, listErr)
+	}
+}
+
+// releaseURL is the download link of a release asset.
+func (m *Manager) releaseURL(tag, asset string) string {
+	return fmt.Sprintf("%s/%s/releases/download/%s/%s", strings.TrimSuffix(m.opts.Download, "/"), m.opts.Repo, tag, asset)
+}
+
+// latestRelease reads the separate manifest of the latest release. It returns
+// errNotFound when that release has none (releases before 1.2.16).
+func (m *Manager) latestRelease(ctx context.Context) (Release, error) {
+	target := fmt.Sprintf("%s/%s/releases/latest/download/%s", strings.TrimSuffix(m.opts.Download, "/"), m.opts.Repo, ManifestFile)
+	raw, err := m.get(ctx, target, "application/octet-stream", maxManifestBytes)
+	if err != nil {
+		return Release{}, err
+	}
+	var man Manifest
+	if err := json.Unmarshal(raw, &man); err != nil || parseVersion(man.Version) == nil {
+		return Release{}, fmt.Errorf("最新前端的 %s 无效", ManifestFile)
+	}
+	// Release tags are the manifest version; installing checks the archive's
+	// own manifest against it again.
+	return Release{
+		Version:     man.Version,
+		RequiresAPI: man.Required(),
+		Compatible:  man.Required() <= m.opts.Level,
+		archive:     m.releaseURL(man.Version, archiveAsset),
+		checksum:    m.releaseURL(man.Version, archiveAsset+".sha256"),
+	}, nil
+}
+
+// listReleases lists recent releases through the GitHub API and reports the
+// newest one and the newest compatible one newer than current. Drafts,
+// prereleases, non-numeric tags and releases without the archive, its
+// checksum and a separate manifest are ignored.
+func (m *Manager) listReleases(ctx context.Context, current string) (*CheckResult, error) {
 	list := fmt.Sprintf("%s/repos/%s/releases?per_page=30", strings.TrimSuffix(m.opts.API, "/"), m.opts.Repo)
 	body, err := m.get(ctx, list, "application/vnd.github+json", maxListBytes)
 	if err != nil {
-		return nil, fmt.Errorf("查询前端版本失败: %w", err)
+		return nil, err
 	}
 	var releases []struct {
 		Tag        string `json:"tag_name"`
