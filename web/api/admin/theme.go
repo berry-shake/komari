@@ -17,8 +17,8 @@ import (
 	"github.com/komari-monitor/komari/database/dbcore"
 	"github.com/komari-monitor/komari/database/models"
 	"github.com/komari-monitor/komari/pkg/config"
+	"github.com/komari-monitor/komari/pkg/frontend"
 	"github.com/komari-monitor/komari/web/api"
-	"github.com/komari-monitor/komari/web/public"
 )
 
 // UploadTheme 上传主题
@@ -71,14 +71,12 @@ func ListThemes(c *gin.Context) {
 	}
 
 	var themes []models.Theme
-	defaultTheme, err := public.PublicFS.ReadFile("defaultTheme/komari-theme.json")
-	if err == nil {
+	// The default theme is whichever frontend is in use: embedded or a newer download.
+	if defaultTheme, ok := frontend.Default().ReadFile(frontend.ManifestFile); ok {
 		dt := models.Theme{}
-		err := json.Unmarshal(defaultTheme, &dt)
-		if err == nil {
+		if err := json.Unmarshal(defaultTheme, &dt); err == nil {
 			themes = append(themes, dt)
 		}
-
 	}
 	for _, entry := range entries {
 		if entry.IsDir() {

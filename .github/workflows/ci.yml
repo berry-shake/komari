@@ -26,5 +26,5 @@ jobs:
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@v1.8.0
           govulncheck ./...
-      - run: go test -race -short ./database/accounts ./pkg/ddns ./web/api/... ./web/router ./web/connection ./web/oauth/... ./web/security ./utils/log ./utils/messageSender/javascript ./database/queryguard
+      - run: go test -race -short ./database/accounts ./pkg/ddns ./pkg/frontend ./web/api/... ./web/router ./web/public ./web/connection ./web/oauth/... ./web/security ./utils/log ./utils/messageSender/javascript ./database/queryguard
       - run: go build -o build/check .

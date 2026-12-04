@@ -43,6 +43,10 @@ gh -R berry-shake/REPOSITORY workflow run release.yml --ref mod -f tag=1.2.4
 
 默认不覆盖已发布资产，后续修复递增版本。本次按维护者明确要求重发 1.2.5：先验证新提交，再删除原 1.2.5 Release、重建标签并重新构建；旧产物在本地留档。安装器先下载临时文件并验证 SHA256，再替换服务；原安装参数继续保留。
 
+## 前端单独更新
+
+后台页面和默认主题可以由服务端直接安装 berry-shake/komari-web 的新版本，不必为只改前端的版本发布服务端。服务端只安装 `komari-theme.json` 中 `requires_api` 不超过 `pkg/frontend.APILevel` 的版本；前端依赖新接口时，两边级别同时加 1，此时仍需服务端发版。入口在 **设置 → 主题管理 → 前端版本**，详见 [前端单独更新](docs/FRONTEND-UPDATE.md)。
+
 ## 原生 DDNS
 
 原生 DDNS 使用 Go 模块与后台 `/admin/ddns`，Cloudflare 设置、记录、状态和最近 500 条日志均存入 komari.db，无需插件运行时。1.2.4 增加服务端日志分页，后台默认每页 20 条，可切换 50/100 条，支持筛选、首末页及前后翻页；清空和刷新回到第一页。

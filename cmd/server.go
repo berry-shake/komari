@@ -14,6 +14,7 @@ import (
 	"github.com/komari-monitor/komari/cmd/flags"
 	"github.com/komari-monitor/komari/pkg/corn"
 	"github.com/komari-monitor/komari/pkg/ddns"
+	"github.com/komari-monitor/komari/pkg/frontend"
 	"github.com/komari-monitor/komari/web/api"
 	agentapi "github.com/komari-monitor/komari/web/api/client"
 
@@ -62,6 +63,7 @@ func RunServer() {
 	InitDatabase()
 	ddns.Default().Start()
 	agentapi.AddressChanged = ddns.Default().NodeAddressChanged
+	frontend.Default().Start(context.Background())
 	if utils.VersionHash != "unknown" {
 		gin.SetMode(gin.ReleaseMode)
 	}

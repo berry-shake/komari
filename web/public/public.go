@@ -15,6 +15,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/komari-monitor/komari/pkg/config"
+	"github.com/komari-monitor/komari/pkg/frontend"
 )
 
 //go:embed defaultTheme
@@ -35,6 +36,9 @@ const (
 
 func init() {
 	_ = os.MkdirAll("./data/theme", 0755)
+	if sub, err := fs.Sub(PublicFS, "defaultTheme"); err == nil {
+		frontend.SetEmbedded(sub)
+	}
 }
 
 func normalizeHTMLLanguage(language string) string {
@@ -112,8 +116,7 @@ func isSafePath(basePath, targetPath string) bool {
 func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) {
 	// 初始化嵌入式文件系统，指向 defaultTheme 根目录
 	// 假设 defaultTheme 内部结构也是: dist/, theme.json 等
-	defaultThemeFS, err := fs.Sub(PublicFS, "defaultTheme")
-	if err != nil {
+	if _, err := fs.Stat(PublicFS, "defaultTheme/dist/index.html"); err != nil {
 		panic("you may forget to put dist of frontend to web/public/defaultTheme/dist")
 	}
 
@@ -158,15 +161,14 @@ func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) {
 			// 本地文件不存在，或读取失败 -> 继续向下回退
 		}
 
-		// 2. 尝试从嵌入式 defaultTheme/{cleanPath} 读取
-		// fs.ReadFile 处理 embed 路径时使用 "/"
+		// 2. 读取默认前端：已安装的较新版本优先，其次是嵌入的 defaultTheme
 		embedPath := filepath.ToSlash(cleanPath)
 
 		if strings.Contains(embedPath, "..") {
 			return nil, "", false
 		}
 
-		if content, err := fs.ReadFile(defaultThemeFS, embedPath); err == nil {
+		if content, ok := frontend.Default().ReadFile(embedPath); ok {
 			return content, mime.TypeByExtension(filepath.Ext(embedPath)), true
 		}
 
